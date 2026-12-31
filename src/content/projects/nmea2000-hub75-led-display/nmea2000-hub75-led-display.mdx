@@ -1,0 +1,299 @@
+---
+title: "NMEA 2000 LED Matrix Display"
+date: 2026-12-31
+category: marine
+tags: ["nmea2000", "canbus", "esp32", "hub75", "led-matrix", "seengreat", "sn65hvd230", "twai", "arduino", "wifi"]
+summary: "An ESP32 reads the boat's NMEA 2000 bus and shows two big, glanceable values on a 64x32 HUB75 LED panel. A phone picks what to show over a Wi-Fi setup page, and the choice survives power loss."
+github: "https://github.com/zugarekd/nmea_led_display"
+links:
+  - label: "NMEA 2000 Sender (bench simulator)"
+    url: "https://github.com/zugarekd/NMEA2000-Sender-Screen"
+  - label: "ESP32-HUB75-MatrixPanel-I2S-DMA"
+    url: "https://github.com/mrcodetastic/ESP32-HUB75-MatrixPanel-DMA"
+  - label: "NMEA2000 Library"
+    url: "https://github.com/ttlappalainen/NMEA2000"
+---
+
+## Overview
+
+A bright, simple display for the helm: a 64x32 RGB LED matrix showing two numbers in big digits, with the unit in small letters underneath, such as **18 kts** next to **24 ft**. An **ESP32** listens to the boat's **NMEA 2000** network through a small CAN transceiver. There are no buttons to learn: power it up, join its Wi-Fi from a phone, pick the two values, and press Save.
+
+![Live NMEA 2000 data on the panel](/projects/nmea2000-hub75-led-display/display-18-kts-24-ft.jpg)
+
+The whole project was built in one long pairing session with an AI coding assistant, Claude Code. This write-up follows that session in order, including the dead ends.
+
+---
+
+## Goal
+
+- Large value, small unit underneath, readable at a glance
+- Code that is easy to extend: adding a new value or unit should be one line
+- Two values side by side, inside a border, split down the middle
+- Read real data off the NMEA 2000 bus using the libraries I already use (`NMEA2000_CAN.h`, `N2kMessages.h`, `N2kMaretron.h`)
+- Configure from a phone: the ESP32 runs its own Wi-Fi access point, shows what is actually on the bus, and lets you choose the two values and their units
+- Settings stored in flash so it comes back the same after a power loss
+
+---
+
+## Hardware
+
+- **ESP32-WROOM-32U** DevKitC-style board, 38 pins, with an external antenna connector. The Arduino IDE board setting that worked was "ESP32-WROOM-DA Module".
+- **Seengreat RGB Matrix Adapter Board (E), V1.1**: carries the ESP32, buffers the signals and has the HUB75 connector and 5V power terminals
+- **64x32 HUB75 panel**, PCB K992F-V2.2, ICN2037 driver chips
+- **SN65HVD230** CAN transceiver board (3.3V)
+- The panel is powered from 5V through the adapter
+
+![ESP32-WROOM-32U](/projects/nmea2000-hub75-led-display/esp32-32u.jpg)
+
+The ESP32 plugs into the adapter's 38-pin socket, and the ribbon cable plus a power lead go to the panel.
+
+![Adapter board with the ESP32 fitted](/projects/nmea2000-hub75-led-display/adapter-with-esp32.jpg)
+
+![Adapter wired to the back of the panel](/projects/nmea2000-hub75-led-display/panel-wiring.jpg)
+
+### Parts List
+
+Prices are approximate, typical online prices at the time of writing; they vary by seller and quantity.
+
+| Part | Notes | Approx. price |
+|---|---|---|
+| ESP32-WROOM-32U dev board (38-pin, USB-C) | "U" = external antenna connector | $8 |
+| 2.4 GHz antenna, IPEX/U.FL pigtail | Required with the 32U; it has no built-in antenna | $5 |
+| Seengreat RGB Matrix Adapter Board (E) V1.1 | ESP32 socket, level buffers, HUB75 + 5V terminals | $15 |
+| 64x32 HUB75 RGB LED panel (P4/P5) | ICN2037 drivers, comes with ribbon + power lead | $20 |
+| SN65HVD230 CAN transceiver board | 3.3V; usually has a 120 Ω terminator fitted | $3 |
+| 5V power supply, 4A or more | Panel at full white draws a few amps | $10 |
+| M12 5-pin cable / NMEA 2000 drop cable | For the bus connection | $10 |
+| Hookup wire, solder, UV resin | Wiring the CAN board to the ESP32 | $8 |
+| *Optional:* 12V to 5V buck converter | To run it from the boat's 12V | $5 |
+| **Total** | | **about $80** |
+
+---
+
+## Getting the Panel to Light Up
+
+This took longer than everything else combined.
+
+The first version used the Seengreat V1.x pin map from their wiki and demo code. Serial output said `begin()` was fine, but the panel stayed completely dark. The things tried, in order:
+
+- **Driver chip setting.** Seengreat's demo uses `FM6126A`, and panels with that chip stay black without the right init sequence. A close look at the panel showed **ICN2037** chips, which are plain shift registers, so `SHIFTREG` is the right setting.
+
+![ICN2037 driver chips on the back of the panel](/projects/nmea2000-hub75-led-display/panel-icn2037.jpg)
+
+- **A pin-by-pin walk.** A small probe sketch toggled one GPIO at a time and printed which ribbon-cable hole it should appear on, so each line could be checked with a meter. Two holes looked dead at first; that turned out to be a loose connection, and on the second pass every pin lined up.
+- **A known-good panel**, and a second ribbon cable. Still dark.
+- **Comparing with a working project.** I had an older sketch (a note-detection display) that drove the same type of panel, wired straight to an ESP32 without the adapter. Copying its library settings fixed it: **double buffering off**. With `double_buff = true`, this panel and adapter combination stayed black.
+
+Once it lit up, the next step was the actual layout. Each value is centered in its half using Adafruit GFX's `getTextBounds`, with a fallback list of fonts from FreeSansBold 24pt down to the built-in font, so a long value like `1850` still fits. Only panes whose text changed get redrawn.
+
+The first two-pane version, running on made-up demo data:
+
+![First two-pane layout on demo data](/projects/nmea2000-hub75-led-display/first-two-pane-display.jpg)
+
+---
+
+## Finding Pins for CAN
+
+With the HUB75 adapter using 14 GPIOs (plus GPIO 3, which is also the serial RX line), there aren't many left. The adapter also has a second socket for an ESP32-S3. Checking the schematic showed the two sockets share only the 14 HUB75 signals and ground. Each socket has its own 5V feed and 3V3, and every other pin is unconnected, so the second socket gives no extra access to the ESP32's spare pins.
+
+Free on the V1.1 adapter: **13, 14, 22, 23, 26, 27**, plus input-only **34, 35, 36, 39**. GPIO 12 is a strapping pin and is best avoided.
+
+The NMEA2000 library defaults to CAN on GPIO 16/4, which the display already uses, so the pins have to be set explicitly. CAN ended up on **TX = GPIO26** and **RX = GPIO27**. With the ESP32 sitting in the adapter's socket, the wires are soldered straight onto the header pins from underneath.
+
+![CAN wires soldered to the underside of the ESP32](/projects/nmea2000-hub75-led-display/can-wires-soldered.jpg)
+
+UV resin holds the hand-soldered wires in place.
+
+![UV resin glue](/projects/nmea2000-hub75-led-display/uv-resin.jpg)
+
+---
+
+## Wiring
+
+### Power
+
+| From | To | Wire |
+|---|---|---|
+| 5V supply + | Adapter **+5V** terminal | red |
+| 5V supply − | Adapter **GND** terminal | black |
+| Adapter 5V/GND output header | Panel power connector | red / black (lead supplied with the panel) |
+
+The ESP32 is powered from the adapter while it sits in the socket. USB can stay plugged in for programming at the same time.
+
+### HUB75 Ribbon (adapter to panel)
+
+The grey ribbon's **red stripe marks pin 1**. The adapter routes each HUB75 pin to these ESP32 GPIOs (Seengreat V1.x):
+
+| HUB75 pin | Signal | ESP32 GPIO | | HUB75 pin | Signal | ESP32 GPIO |
+|---|---|---|---|---|---|---|
+| 1 | R1 | 18 | | 2 | G1 | 25 |
+| 3 | B1 | 5 | | 4 | GND | GND |
+| 5 | R2 | 17 | | 6 | G2 | 33 |
+| 7 | B2 | 16 | | 8 | E | 32 |
+| 9 | A | 4 | | 10 | B | 3 |
+| 11 | C | 0 | | 12 | D | 21 |
+| 13 | CLK | 2 | | 14 | LAT | 19 |
+| 15 | OE | 15 | | 16 | GND | GND |
+
+`B` on GPIO 3 is also the ESP32's serial RX line, so the Serial Monitor can print but can't receive input.
+
+### CAN Transceiver (SN65HVD230 to ESP32)
+
+| SN65HVD230 | ESP32 pin |
+|---|---|
+| TX / CTX | GPIO26 |
+| RX / CRX | GPIO27 |
+| 3V3 | 3V3 (from the ESP32 itself, not the adapter) |
+| GND | GND |
+
+On a CAN transceiver board, TX goes to the ESP32's TX pin and RX to RX. They are **not** crossed like a serial UART. The transceiver's "TX" is the input the ESP32 sends into.
+
+### Bus Cable (SN65HVD230 to NMEA 2000)
+
+| SN65HVD230 | M12 pin | Signal | NMEA 2000 cable | Generic M12 sensor cable |
+|---|---|---|---|---|
+| CANH | 4 | NET-H | white | black |
+| CANL | 5 (center) | NET-L | blue | grey |
+| GND (ESP32) | 3 | NET-C, ground | black | blue |
+| *not connected* | 2 | NET-S, +12V | red | white |
+| *not connected* | 1 | Shield | bare | brown |
+
+Most SN65HVD230 boards have a 120 Ω terminating resistor fitted. On a two-device bench bus it can serve as one end's terminator; when teeing into a boat's backbone, which is already terminated at both ends, remove it. Never connect NET-S (+12V) to the transceiver or the ESP32.
+
+---
+
+## Software Design
+
+The sketch is split so that adding data is easy and nothing else needs to change:
+
+| File | Purpose |
+|---|---|
+| `config.h` | Pins, panel timing, Wi-Fi and CAN options |
+| `ValueDisplay.*` | Border, panes, centered value and unit |
+| `Catalog.*` | The list of displayable values and units |
+| `N2kData.*` | NMEA 2000 listener and PGN decoding |
+| `NMEA2000_twai.h` | CAN driver for ESP32 board package 4.x |
+| `Settings.*` | Saved settings in flash |
+| `WebUI.*` | Wi-Fi access point and phone setup page |
+
+Values are stored internally in SI units (m/s, meters, Kelvin, radians), exactly as NMEA 2000 sends them. Each display unit is one line in a table with a factor, an offset and the number of decimals, so knots, mph, km/h, feet, meters, fathoms, °F/°C, psi/bar/kPa, gph/L/h and more are just conversions. Decoded PGNs include COG/SOG, boat speed, heading, depth (with transducer offset), wind, water and air temperature, engine rapid and dynamic parameters, battery status, fluid level and Maretron fuel flow.
+
+The display runs in **listen-only** mode on the NMEA 2000 side: it never claims an address or sends messages, so it can't disturb anything on the boat.
+
+Settings are saved by name (`"sog"`, `"kts"`) rather than by number, so adding new items to the catalog later never scrambles saved settings.
+
+### A New CAN Driver for Board Package 4.0.0
+
+The usual NMEA2000 route on an ESP32 is `NMEA2000_CAN.h`, which pulls in the `NMEA2000_esp32` driver. On ESP32 Arduino board package 4.0.0 that fails to build:
+
+```
+fatal error: driver/periph_ctrl.h: No such file or directory
+```
+
+That driver reaches into ESP-IDF internals that no longer exist. Rather than staying on an old board package, the project includes a small driver, `NMEA2000_twai.h`, built on the official ESP-IDF TWAI (CAN) driver. It plugs into the same NMEA2000 library, so `N2kMessages.h` and `N2kMaretron.h` work unchanged. The sketch picks the driver automatically from the board package version.
+
+---
+
+## Phone Setup Page
+
+At power-up the ESP32 starts a Wi-Fi access point called **N2K-Display**. Joining it from a phone pops up a captive-portal page (or browse to 192.168.4.1).
+
+![Phone setup page](/projects/nmea2000-hub75-led-display/phone-setup.jpg)
+
+- Choose one or two values, and set the brightness
+- For each value, pick what to show, its unit and its color
+- Items currently being received on the bus are marked with a dot, and the page shows a live preview
+- At the bottom, a "Seen on the bus" list shows every PGN and source address heard, with a name where it's known
+
+The page is plain HTML and JavaScript served from the ESP32, with a small JSON API behind it. Save writes the settings to flash.
+
+---
+
+## Problem: Wi-Fi Scrambles the Panel
+
+As soon as Wi-Fi was on, the panel filled with **vertical bars scrolling right to left**. Turning Wi-Fi off fixed it instantly. Moving or removing the antenna changed how the bars looked, so it's clearly related to the radio.
+
+Things tried that did **not** fix it:
+
+- Lowering Wi-Fi transmit power all the way down
+- Lowering the panel's data clock from 20 MHz to 10 and then 8 MHz
+- Changing the clock edge the panel reads data on
+- Turning off Wi-Fi power saving
+- Going back to ESP32 board package 3.3.12
+
+The odd part is that the old note-detection project runs Wi-Fi and the same type of panel without any problem. The main difference is that it's wired directly to the panel instead of going through the adapter. One theory is the adapter's 74HC245 buffers, which run at 5V and want close to 3.5V for a logic high while the ESP32 only drives 3.3V, leaving very little margin. The root cause is still not proven.
+
+### Workaround: Wi-Fi as a Setup Window
+
+Since Wi-Fi is only needed for setup, it doesn't need to be on while you're underway:
+
+1. At power-up Wi-Fi is on, and the border turns **orange** to show it
+2. Press **Save** on the phone, and Wi-Fi turns off
+3. To change settings later, press the **EN** button on the ESP32 to get the setup Wi-Fi back
+
+The first version simply turned Wi-Fi off after Save, but the bars **froze in place** instead of going away. Starting Wi-Fi had knocked the panel's DMA output out of step, and stopping it didn't put it back. The fix was to have the ESP32 **restart itself** into a display-only mode after Save. A flag kept in RTC memory survives a software restart, so the next boot knows to skip Wi-Fi and the color test. A power cycle or pressing EN always brings Wi-Fi back, so it's impossible to lock yourself out.
+
+---
+
+## Problem: No Data on the Bus
+
+With demo data switched off, the display showed nothing but `--`. To split the problem up, I wrote a separate test sketch, **can_test**, that skips the display, Wi-Fi and the NMEA2000 library and talks to the ESP32's CAN controller directly. It does three things:
+
+1. **A raw pin check** before CAN starts: how often each pin changes level in one second
+2. **A self-test**: send one frame through the transceiver and check it comes back. This needs no other device on the bus and proves the ESP32-to-transceiver wiring and power.
+3. **A frame log** with decoded values, plus a summary every 5 seconds with the controller state, error counters and a PGN table
+
+The result was a passing self-test, but zero frames, zero errors and no level changes on the RX pin: a completely silent bus. Zero errors was the important clue. Wrong termination, swapped wires or a wrong bit rate would all have shown up as errors. Nothing at all meant no signal was reaching the transceiver.
+
+### The Cable Colors
+
+The test bench uses an **M12 cable**, but a generic industrial sensor cable, not an NMEA 2000 one. Same connector, different colors:
+
+| Pin | Signal | NMEA 2000 cable | Generic M12 sensor cable |
+|---|---|---|---|
+| 1 | Shield | bare | brown |
+| 2 | NET-S (+12V) | red | **white** |
+| 3 | NET-C (ground) | black | **blue** |
+| 4 | NET-H (CANH) | white | **black** |
+| 5 | NET-L (CANL) | blue | **grey** |
+
+I had wired white and blue as CAN, which on this cable are actually **+12V and ground**. Moving CANH to black and CANL to grey fixed it immediately. Going by the connector pin numbers with a continuity tester is the only safe way.
+
+### The Sender Going Silent
+
+Data now showed up, but only for a few seconds after resetting the bench simulator, my [NMEA2000-Sender-Screen](https://github.com/zugarekd/NMEA2000-Sender-Screen) project. Then it went back to `--`. Every time the display restarted after Save, the sender went quiet and stayed quiet until it was reset.
+
+The sender was still using the old `NMEA2000_esp32` driver, which doesn't recover well, especially when it's the only other node on the bus and nothing acknowledges its frames. Switching the sender to the same `NMEA2000_twai.h` driver fixed it for good. Rebuilding the sender also needed a small patch to the TFT_eSPI screen library for the newer board package: `VSPI_HOST` and `HSPI_HOST` are now called `SPI3_HOST` and `SPI2_HOST`.
+
+---
+
+## Final Result
+
+Live data from the sender: engine RPM set with its joystick, and battery voltage.
+
+![Live NMEA 2000 data: RPM and battery voltage](/projects/nmea2000-hub75-led-display/live-can-data.jpg)
+
+![Speed and depth](/projects/nmea2000-hub75-led-display/display-6-5-kts-10-ft.jpg)
+
+- Two large values on the 64x32 panel, each with its unit and color
+- Real NMEA 2000 data through an SN65HVD230 transceiver, in listen-only mode
+- Phone setup over the ESP32's own Wi-Fi, with a list of everything seen on the bus
+- Settings saved in flash and restored after a power loss
+- Builds on ESP32 board package 4.0.0, and on 3.x
+
+---
+
+## Lessons Learned
+
+- **When a panel stays dark, find a known-good configuration and copy it exactly.** The pin walk proved the wiring was fine. The real problem was one library setting.
+- **Zero errors is information.** A CAN bus with errors has a signal problem; a bus with no frames and no errors has no signal at all.
+- **Don't trust wire colors on M12 cables.** Generic sensor cables put +12V on white.
+- **Build a loopback self-test into bus tools.** It splits "my side is broken" from "the bus is broken" in one step, with no second device needed.
+- **Watch the Arduino IDE's open tabs.** At one point an old copy of `config.h` that was still open in the IDE got saved over the newer file, quietly undoing changes.
+- **Sometimes the fix is a workaround.** The Wi-Fi interference is still not fully explained, but making Wi-Fi a setup-only window with a clean restart solved the real problem: a readable display at the helm.
+
+---
+
+## Source
+
+Display code: [nmea_led_display](https://github.com/zugarekd/nmea_led_display). Pins and options are all in `config.h`. Bench simulator: [NMEA2000-Sender-Screen](https://github.com/zugarekd/NMEA2000-Sender-Screen).
